@@ -1,26 +1,55 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
+import { ensureRealtimeProbed, isRealtimeAvailable } from '../lib/realtime';
 import { useSyncStore } from '../syncStore';
 import { useToastStore } from '../toastStore';
-import { useAuthStore } from '../authStore';
 
 /**
  * Hook untuk Supabase Realtime subscription
  * Mendengarkan perubahan data wedding_data secara real-time
- * 
+ *
  * FIX: Menggunakan timestamp comparison untuk filter own updates
+ *
+ * FIX (WebSocket 401): Pada project Supabase lama (sebelum ~Maret 2025),
+ * koneksi WebSocket ke /realtime/v1/websocket dapat selalu ditolak gateway
+ * dengan HTTP 401 UNAUTHORIZED_INVALID_API_KEY — bahkan saat anon key valid
+ * untuk REST/Auth. Akibatnya setiap subscribe() gagal dan console dibanjiri
+ * error "WebSocket connection ... failed".
+ *
+ * Solusi:
+ * 1. Probe realtime dilakukan SEKALI per sesi (lihat lib/realtime.ts).
+ *    Jika realtime tidak tersedia, tidak ada lagi percobaan WebSocket —
+ *    aplikasi beralih ke fallback polling REST berkala agar pembaruan
+ *    dari pasangan tetap diterima.
+ * 2. Fallback polling juga menutup kasus sinkronisasi tertunda bila
+ *    WebSocket mati di tengah sesi.
  */
+const POLL_INTERVAL_MS = 15000; // fallback polling tiap 15 detik
+
 export function useRealtimeSync(weddingId: string | null, enabled: boolean = true) {
   const { syncFromCloud, lastSyncTimestamp } = useSyncStore();
   const { addToast } = useToastStore();
   const channelRef = useRef<any>(null);
+  const [connected, setConnected] = useState(false);
+  const [realtimeUsable, setRealtimeUsable] = useState<boolean>(() => isRealtimeAvailable());
 
+  // Jalankan probe realtime sekali saat hook pertama dipakai
   useEffect(() => {
-    if (!weddingId || !enabled || !supabase) {
+    if (!supabase || !enabled) return;
+    let cancelled = false;
+    ensureRealtimeProbed().then((ok) => {
+      if (!cancelled) setRealtimeUsable(ok);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled]);
+
+  // ===== Subscription Realtime (hanya jika realtime tersedia) =====
+  useEffect(() => {
+    if (!weddingId || !enabled || !supabase || !realtimeUsable) {
       return;
     }
-
-
 
     const channel = supabase
       .channel(`wedding-room-${weddingId}`)
@@ -33,8 +62,6 @@ export function useRealtimeSync(weddingId: string | null, enabled: boolean = tru
           filter: `id=eq.${weddingId}`,
         },
         async (payload) => {
-
-
           if (!payload || !payload.new) {
             console.warn('⚠️ Invalid realtime payload');
             return;
@@ -46,7 +73,6 @@ export function useRealtimeSync(weddingId: string | null, enabled: boolean = tru
           // FIX: Filter berdasarkan timestamp
           // Jika remote updated_at sama dengan lastSyncTimestamp kita, ini dari diri sendiri
           if (remoteUpdatedAt && remoteUpdatedAt === lastSyncTimestamp) {
-
             return;
           }
 
@@ -55,7 +81,7 @@ export function useRealtimeSync(weddingId: string | null, enabled: boolean = tru
             const remoteTime = new Date(remoteUpdatedAt).getTime();
             const localTime = new Date(lastSyncTimestamp).getTime();
             const diff = Math.abs(remoteTime - localTime);
-            
+
             if (diff < 5000) {
               console.log(`⏭️ Skipping recent update (${diff}ms < 5000ms threshold)`);
               return;
@@ -69,14 +95,10 @@ export function useRealtimeSync(weddingId: string | null, enabled: boolean = tru
             return;
           }
 
-          // OPTIMASI (TUGAS 1): Check cooldown yang lama DIHAPUS agar realtime
-          // update dari pasangan tidak tertunda. Perlindungan race condition
-          // sudah ditangani oleh flag isSyncingToCloud/isSyncingFromCloud di atas.
           // Process update dari user lain
           try {
-
             const success = await syncFromCloud(false);
-            
+
             if (success) {
               addToast('Data diperbarui oleh pasangan Anda', 'info');
             }
@@ -86,21 +108,55 @@ export function useRealtimeSync(weddingId: string | null, enabled: boolean = tru
         }
       )
       .subscribe((status) => {
-
+        if (status === 'SUBSCRIBED') {
+          setConnected(true);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          // Realtime ternyata tidak bisa dipakai di sesi ini → matikan agar
+          // tidak ada retry WebSocket berulang, aktifkan fallback polling.
+          setConnected(false);
+          setRealtimeUsable(false);
+        } else {
+          setConnected(false);
+        }
       });
 
     channelRef.current = channel;
 
     return () => {
-
       if (channelRef.current && supabase) {
         supabase.removeChannel(channelRef.current);
         channelRef.current = null;
       }
+      setConnected(false);
     };
-  }, [weddingId, enabled, syncFromCloud, addToast, lastSyncTimestamp]);
+  }, [weddingId, enabled, realtimeUsable, syncFromCloud, addToast, lastSyncTimestamp]);
+
+  // ===== Fallback: polling REST saat realtime tidak tersedia =====
+  useEffect(() => {
+    if (!weddingId || !enabled || !supabase || realtimeUsable) {
+      return;
+    }
+
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      try {
+        const success = await syncFromCloud(false);
+        if (success) {
+          addToast('Data diperbarui oleh pasangan Anda', 'info');
+        }
+      } catch (error) {
+        console.error('❌ Error during fallback polling:', error);
+      }
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [weddingId, enabled, realtimeUsable, syncFromCloud, addToast]);
 
   return {
-    isConnected: channelRef.current !== null,
+    isConnected: connected,
   };
 }
