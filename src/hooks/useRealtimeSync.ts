@@ -138,17 +138,38 @@ export function useRealtimeSync(weddingId: string | null, enabled: boolean = tru
     }
 
     let cancelled = false;
-    const interval = setInterval(async () => {
+
+    // Helper: bandingkan updated_at cloud vs lastSyncTimestamp lokal.
+    // Hanya pull jika cloud lebih baru — mencegah toast palsu & overwrite
+    // perubahan lokal yang belum terkirim ke cloud.
+    const pollOnce = async () => {
       if (cancelled || document.visibilityState !== 'visible') return;
+      if ((window as any).__SYNC_STATE__?.isSyncingToCloud?.()) return;
+      const { lastSyncTimestamp: lst, syncFromCloud: pull } = useSyncStore.getState();
       try {
-        const success = await syncFromCloud(false);
-        if (success) {
-          addToast('Data diperbarui oleh pasangan Anda', 'info');
+        const { data, error } = await supabase!
+          .from('wedding_data')
+          .select('updated_at')
+          .eq('id', weddingId)
+          .single();
+        if (error || !data) return;
+        const remoteTime = new Date(data.updated_at).getTime();
+        const localTime = lst ? new Date(lst).getTime() : 0;
+        // Selisih > 2 detik dianggap pembaruan nyata dari perangkat lain
+        if (remoteTime - localTime > 2000) {
+          const success = await pull(false);
+          if (success && !cancelled) {
+            addToast('Data diperbarui oleh pasangan Anda', 'info');
+          }
         }
       } catch (error) {
         console.error('❌ Error during fallback polling:', error);
       }
-    }, POLL_INTERVAL_MS);
+    };
+
+    // Poll langsung saat fallback aktif (jangan tunggu 15 dtk pertama)
+    pollOnce();
+    const interval = setInterval(pollOnce, POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
